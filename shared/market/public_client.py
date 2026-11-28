@@ -136,11 +136,20 @@ class IndianStockPublicClient:
             return "BSE", clean[:-3]
         return default_exchange.upper(), clean
 
+    _INDEX_ALIASES = {
+        "NIFTY50": "^NSEI",
+        "NIFTY": "^NSEI",
+        "INDIAVIX": "^INDIAVIX",
+        "SENSEX": "^BSESN",
+    }
+
     @classmethod
     def provider_symbol(cls, symbol: str | StockSymbol, default_exchange: str = "NSE") -> str:
         exchange, trading_symbol = cls.normalize_symbol(symbol, default_exchange)
         if trading_symbol.startswith("^"):
             return trading_symbol
+        if trading_symbol in cls._INDEX_ALIASES:
+            return cls._INDEX_ALIASES[trading_symbol]
         return f"{trading_symbol}.{'BO' if exchange == 'BSE' else 'NS'}"
 
     async def _request_chart(

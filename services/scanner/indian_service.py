@@ -12,6 +12,7 @@ from core.repository.beta_store import BetaStore
 from core.repository.quote_repo import QuoteRepository
 from market.fundamentals import FundamentalData, FundamentalDataProvider
 from market.provider import MarketDataProvider
+from market.regime import MarketRegime, MarketRegimeDecision, MarketRegimeDetector
 from market.session import BSE_SESSION, NSE_SESSION
 from market.symbols import StockSymbol
 from scanner.validation import MarketDataValidator
@@ -52,6 +53,9 @@ class IndianScannerService:
         holiday_calendar: HolidayCalendar | None = None,
         screening_rules: ScreeningRuleSet | Mapping[str, Any] | None = None,
         fundamental_provider: FundamentalDataProvider | None = None,
+        regime_detector: MarketRegimeDetector | None = None,
+        benchmark_symbol: StockSymbol | None = None,
+        vix_symbol: StockSymbol | None = None,
     ) -> None:
         self.provider = provider
         self.store = store
@@ -78,6 +82,9 @@ class IndianScannerService:
         else:
             raise ScreeningRuleConfigError("screening_rules must be a rule set or mapping")
         self.fundamental_provider = fundamental_provider
+        self.regime_detector = regime_detector
+        self.benchmark_symbol = benchmark_symbol or StockSymbol("NSE", "NIFTY50")
+        self.vix_symbol = vix_symbol or StockSymbol("NSE", "INDIAVIX")
 
     def _affordable_quantity(self, symbol: StockSymbol, price: Decimal) -> int:
         quantity = int((Decimal("1000") / price).to_integral_value(rounding=ROUND_FLOOR))
@@ -94,6 +101,39 @@ class IndianScannerService:
         now = self.clock()
         cycle_id = "cycle-" + sha256(now.isoformat().encode()).hexdigest()[:20]
         prepared: dict[str, tuple[ScannerCandidate, Any, Any]] = {}
+
+        # Module 04: Top-Down Market Regime Evaluation
+        regime_decision: MarketRegimeDecision | None = None
+        if self.regime_detector is not None:
+            try:
+                b_candles = await self.provider.get_candles(self.benchmark_symbol, "1d", 80)
+                b_df = enrich_candles_df(b_candles)
+                vix_val = None
+                if self.vix_symbol:
+                    try:
+                        v_quote = await self.provider.get_quote(self.vix_symbol)
+                        if v_quote and v_quote.is_fresh(now, self.max_quote_age * 2):
+                            vix_val = float(v_quote.price)
+                    except Exception:
+                        pass
+                regime_decision = self.regime_detector.evaluate(b_df, vix_value=vix_val, timestamp=now)
+                result["regime"] = {
+                    "regime": regime_decision.regime.value,
+                    "reason": regime_decision.reason,
+                    "score_threshold_modifier": regime_decision.score_threshold_modifier,
+                    "position_size_multiplier": str(regime_decision.position_size_multiplier),
+                    "allowed_strategies": sorted(regime_decision.allowed_strategies),
+                }
+            except Exception as e:
+                regime_decision = MarketRegimeDecision(
+                    regime=MarketRegime.NEUTRAL_UNKNOWN,
+                    allowed_strategies=frozenset(self.strategies.keys()),
+                    score_threshold_modifier=0,
+                    position_size_multiplier=Decimal("0.80"),
+                    benchmark_symbol=self.benchmark_symbol,
+                    reason=f"Regime evaluation error: {e}",
+                    timestamp=now,
+                )
 
         async def reject(symbol: StockSymbol, stage: int, code: str, message: str, evidence: dict[str, Any] | None = None) -> None:
             result["rejections"].append({"symbol": symbol.canonical, "stage": stage, "code": code})
@@ -213,7 +253,12 @@ class IndianScannerService:
             )
             prepared[symbol.canonical] = (candidate, quote, df)
 
-        ranked = self.ranker.rank([row[0] for row in prepared.values()], {"regime": "BULL"})
+        regime_context_val = (
+            "BULL"
+            if (regime_decision is None or regime_decision.regime == MarketRegime.BULL_TRENDING)
+            else regime_decision.regime.value
+        )
+        ranked = self.ranker.rank([row[0] for row in prepared.values()], {"regime": regime_context_val})
         await self.store.save_rankings(cycle_id, [
             {
                 "canonical_symbol": candidate.symbol.canonical,
@@ -224,14 +269,24 @@ class IndianScannerService:
             for index, candidate in enumerate(ranked, start=1)
         ])
 
+        # If regime is defensive, halt new entries for all candidates
+        if regime_decision is not None and regime_decision.is_defensive:
+            for candidate in ranked:
+                await reject(candidate.symbol, 4, "REGIME_DEFENSIVE", regime_decision.reason)
+            return result
+
+        min_score = regime_decision.effective_min_score(85) if regime_decision else 85
+
         # Expensive strategy and news pass is bounded to the ranked top 50.
         for candidate in ranked:
             symbol = candidate.symbol
             _, quote, df = prepared[symbol.canonical]
             triggered_signals = []
             for _, strat in self.strategies.items():
+                if regime_decision is not None and not regime_decision.is_strategy_allowed(strat.name):
+                    continue
                 sig = strat.evaluate(df, symbol)
-                if sig and sig.score >= 85:
+                if sig and sig.score >= min_score:
                     triggered_signals.append(sig)
 
             if not triggered_signals:

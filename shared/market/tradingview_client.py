@@ -103,10 +103,18 @@ class TradingViewPublicClient:
             return "BSE", clean[:-3]
         return default_exchange.upper(), clean
 
+    _INDEX_ALIASES = {
+        ("NSE", "NIFTY50"): "NSE:NIFTY",
+        ("NSE", "INDIAVIX"): "NSE:INDIAVIX",
+        ("BSE", "SENSEX"): "BSE:SENSEX",
+    }
+
     @classmethod
     def provider_ticker(cls, symbol: str | StockSymbol, default_exchange: str = "NSE") -> str:
         """Format symbol as TradingView ticker string, e.g. 'NSE:TATASTEEL'."""
         exchange, trading_symbol = cls.normalize_symbol(symbol, default_exchange)
+        if (exchange, trading_symbol) in cls._INDEX_ALIASES:
+            return cls._INDEX_ALIASES[(exchange, trading_symbol)]
         return f"{exchange}:{trading_symbol}"
 
     async def _rate_limit(self) -> None:

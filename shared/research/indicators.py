@@ -123,6 +123,80 @@ def compute_rvol(volume: np.ndarray, period: int = 20) -> np.ndarray:
     return rvol
 
 
+def compute_adx(
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    period: int = 14,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Average Directional Index (ADX) with Wilder smoothing.
+
+    Returns:
+        (adx, plus_di, minus_di)
+    """
+    n = len(close)
+    adx = np.full(n, np.nan)
+    plus_di = np.full(n, np.nan)
+    minus_di = np.full(n, np.nan)
+
+    if n < (2 * period) + 1:
+        return adx, plus_di, minus_di
+
+    tr = np.zeros(n)
+    plus_dm = np.zeros(n)
+    minus_dm = np.zeros(n)
+
+    for i in range(1, n):
+        hl = high[i] - low[i]
+        hc = abs(high[i] - close[i - 1])
+        lc = abs(low[i] - close[i - 1])
+        tr[i] = max(hl, hc, lc)
+
+        up_move = high[i] - high[i - 1]
+        down_move = low[i - 1] - low[i]
+
+        if up_move > down_move and up_move > 0:
+            plus_dm[i] = up_move
+        if down_move > up_move and down_move > 0:
+            minus_dm[i] = down_move
+
+    # Wilder smoothing for TR and DMs
+    smooth_tr = float(np.sum(tr[1 : period + 1]))
+    smooth_plus_dm = float(np.sum(plus_dm[1 : period + 1]))
+    smooth_minus_dm = float(np.sum(minus_dm[1 : period + 1]))
+
+    dx = np.full(n, np.nan)
+
+    p_di = 100.0 * (smooth_plus_dm / smooth_tr) if smooth_tr > 0 else 0.0
+    m_di = 100.0 * (smooth_minus_dm / smooth_tr) if smooth_tr > 0 else 0.0
+    plus_di[period] = p_di
+    minus_di[period] = m_di
+    di_sum = p_di + m_di
+    dx[period] = 100.0 * abs(p_di - m_di) / di_sum if di_sum > 0 else 0.0
+
+    k = 1.0 / period
+    for i in range(period + 1, n):
+        smooth_tr = smooth_tr - (smooth_tr * k) + tr[i]
+        smooth_plus_dm = smooth_plus_dm - (smooth_plus_dm * k) + plus_dm[i]
+        smooth_minus_dm = smooth_minus_dm - (smooth_minus_dm * k) + minus_dm[i]
+
+        p_di = 100.0 * (smooth_plus_dm / smooth_tr) if smooth_tr > 0 else 0.0
+        m_di = 100.0 * (smooth_minus_dm / smooth_tr) if smooth_tr > 0 else 0.0
+        plus_di[i] = p_di
+        minus_di[i] = m_di
+        di_sum = p_di + m_di
+        dx[i] = 100.0 * abs(p_di - m_di) / di_sum if di_sum > 0 else 0.0
+
+    first_adx_idx = (2 * period) - 1
+    valid_dx = dx[period : first_adx_idx + 1]
+    if len(valid_dx) == period and not np.isnan(valid_dx).any():
+        adx[first_adx_idx] = float(np.mean(valid_dx))
+        for i in range(first_adx_idx + 1, n):
+            adx[i] = (adx[i - 1] * (period - 1) + dx[i]) / period
+
+    return adx, plus_di, minus_di
+
+
 def enrich_candles_df(candles: list[dict[str, Any]]) -> pd.DataFrame:
     """
     Takes raw candle dicts [{'timestamp', 'open', 'high', 'low', 'close', 'volume'}, ...]
@@ -178,5 +252,16 @@ def enrich_candles_df(candles: list[dict[str, Any]]) -> pd.DataFrame:
     df["candle_range"] = candle_range
     roll_min_7 = pd.Series(candle_range).rolling(7).min().values
     df["is_nr7"] = candle_range <= (roll_min_7 + 1e-9)
+
+    # ADX & Directional Movement (14)
+    if n >= 29:
+        adx, p_di, m_di = compute_adx(highs, lows, closes, 14)
+        df["adx_14"] = adx
+        df["plus_di_14"] = p_di
+        df["minus_di_14"] = m_di
+    else:
+        df["adx_14"] = np.full(n, np.nan)
+        df["plus_di_14"] = np.full(n, np.nan)
+        df["minus_di_14"] = np.full(n, np.nan)
 
     return df

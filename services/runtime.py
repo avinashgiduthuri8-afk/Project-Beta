@@ -36,6 +36,7 @@ from market.instruments import DhanInstrumentMaster
 from market.holidays import HolidayCalendar
 from market.news_service import NewsSentimentService
 from market.provider import DhanMarketDataProvider, TradingViewMarketDataProvider, YahooMarketDataProvider
+from market.regime import MarketRegimeDetector
 from market.symbols import StockSymbol
 from market.tradingview_client import TradingViewPublicClient
 from services.paper_bot.indian_service import IndianPaperService
@@ -119,6 +120,7 @@ async def run_scanner(telegram_client: TelegramClient | None = None) -> None:
         eligibility_engine=EligibilityEngine(price_ceiling=Decimal(str(cfg.price_ceiling_inr))),
         instruments=instruments,
         holiday_calendar=HolidayCalendar.from_json("config/nse_holidays.json"),
+        regime_detector=MarketRegimeDetector(),
     )
     try:
         while True:

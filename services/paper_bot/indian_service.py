@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from datetime import datetime
-from decimal import Decimal
+from datetime import datetime, timedelta
+from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha256
 import json
 from typing import Any
@@ -14,6 +14,7 @@ from execution.indian_charges import IndianEquityChargeModel
 from market.models import MarketQuote
 from market.symbols import StockSymbol
 from paper.execution.fill_simulator import PaperFillSimulator, PaperOrder
+from services.paper_bot.qualification_gate import PaperQualificationGate, QualificationReport
 from services.paper_bot.risk import DailyRiskState, PaperRiskPolicy
 
 
@@ -32,6 +33,8 @@ class IndianPaperService:
         risk_policy: PaperRiskPolicy | None = None,
         max_open_positions: int = 3,
         max_positions_per_sector: int = 1,
+        max_holding_days: int = 20,
+        qualification_gate: PaperQualificationGate | None = None,
     ) -> None:
         self.repo = repo
         self.allocation = Decimal(allocation)
@@ -41,6 +44,8 @@ class IndianPaperService:
         self.risk_policy = risk_policy or PaperRiskPolicy()
         self.max_open_positions = int(max_open_positions)
         self.max_positions_per_sector = int(max_positions_per_sector)
+        self.max_holding_days = int(max_holding_days)
+        self.qualification_gate = qualification_gate or PaperQualificationGate()
 
     async def handle_signal(self, signal: dict, quote: MarketQuote, now: datetime) -> dict:
         if str(signal.get("mode", "")).upper() != "PAPER":
@@ -99,16 +104,19 @@ class IndianPaperService:
 
         position_id = "pos-" + sha256(str(signal["id"]).encode()).hexdigest()[:16]
 
-        # Record charges and swing-trading exit targets (SL, TP, strategy, timeframe)
+        # Record charges and swing-trading exit targets (SL, TP, ratcheted trail state, strategy)
         breakdown = {key: str(value) for key, value in charge.as_dict().items()}
-        if "stop_loss" in signal:
+        if "stop_loss" in signal and signal["stop_loss"] is not None:
             breakdown["stop_loss"] = str(signal["stop_loss"])
-        if "take_profit" in signal:
+            breakdown["initial_stop_loss"] = str(signal["stop_loss"])
+        if "take_profit" in signal and signal["take_profit"] is not None:
             breakdown["take_profit"] = str(signal["take_profit"])
         if "strategy" in signal:
             breakdown["strategy"] = str(signal["strategy"])
         if "timeframe" in signal:
             breakdown["timeframe"] = str(signal["timeframe"])
+        breakdown["highest_price"] = str(fill.price)
+        breakdown["trailing_active"] = False
         breakdown["sector"] = sector
 
         opened = await self.repo.open_position_once(
@@ -158,8 +166,8 @@ class IndianPaperService:
     async def evaluate_open_positions(self, quotes: Any, now: datetime) -> list[dict[str, Any]]:
         """
         Monitors active swing positions across days, weeks, or months.
-        Evaluates current quotes against Stop-Loss and Take-Profit price thresholds.
-        Executes Delivery (CNC) exits and records net P&L in beta_journal.
+        Evaluates current quotes against Stop-Loss, Take-Profit, Ratcheted Trailing Stop,
+        and Time-Decay exit rules. Executes Delivery (CNC) exits into beta_journal.
         """
         exits = []
         open_positions = await self.repo.get_open_positions()
@@ -173,19 +181,30 @@ class IndianPaperService:
             except Exception:
                 meta = {}
 
+            entry_dec = Decimal(str(pos["entry_price"]))
             sl_str = meta.get("stop_loss")
+            initial_sl_str = meta.get("initial_stop_loss") or sl_str
             tp_str = meta.get("take_profit")
             strategy = meta.get("strategy") or "STE"
+            trailing_active = bool(meta.get("trailing_active", False))
 
             should_exit = False
             exit_reason = None
 
-            if sl_str and quote.price <= Decimal(sl_str):
+            if sl_str and quote.price <= Decimal(str(sl_str)):
                 should_exit = True
-                exit_reason = "STOP_LOSS_HIT"
-            elif tp_str and quote.price >= Decimal(tp_str):
+                exit_reason = "TRAILING_STOP_HIT" if trailing_active else "STOP_LOSS_HIT"
+            elif tp_str and quote.price >= Decimal(str(tp_str)):
                 should_exit = True
                 exit_reason = "TAKE_PROFIT_HIT"
+            elif self.max_holding_days > 0 and pos.get("opened_at"):
+                try:
+                    opened_dt = datetime.fromisoformat(str(pos["opened_at"]))
+                    if opened_dt.tzinfo is not None and (now - opened_dt) >= timedelta(days=self.max_holding_days):
+                        should_exit = True
+                        exit_reason = "TIME_DECAY_EXIT"
+                except ValueError:
+                    pass
 
             if should_exit:
                 res = await self.repo.close_position(pos["id"], quote.price, strategy, now)
@@ -193,7 +212,7 @@ class IndianPaperService:
                 if self.telegram_client:
                     try:
                         import asyncio
-                        entry_flt = float(pos["entry_price"])
+                        entry_flt = float(entry_dec)
                         exit_flt = float(quote.price)
                         qty_int = int(pos["quantity"])
                         gross = (exit_flt - entry_flt) * qty_int
@@ -213,8 +232,43 @@ class IndianPaperService:
                         )
                     except Exception:
                         pass
+                continue
+
+            # Ratcheted trailing stop update on favorable excursion (monotonic upward only)
+            prev_high = Decimal(str(meta.get("highest_price") or entry_dec))
+            new_high = max(prev_high, quote.price)
+            metadata_changed = new_high > prev_high
+            meta["highest_price"] = str(new_high)
+
+            if sl_str and initial_sl_str:
+                current_sl = Decimal(str(sl_str))
+                initial_sl = Decimal(str(initial_sl_str))
+                risk_r = entry_dec - initial_sl
+                if risk_r > 0:
+                    candidate_sl = current_sl
+                    # At +1.5R or higher: trail stop 1R behind highest achieved price
+                    if new_high >= entry_dec + (Decimal("1.5") * risk_r):
+                        candidate_sl = (new_high - risk_r).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                    # At +1.0R: ratchet stop to fee-adjusted breakeven (+0.30% covers CNC statutory fees)
+                    elif new_high >= entry_dec + risk_r:
+                        candidate_sl = (entry_dec * Decimal("1.003")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+                    if candidate_sl > current_sl:
+                        meta["stop_loss"] = str(candidate_sl)
+                        meta["trailing_active"] = True
+                        metadata_changed = True
+
+            if metadata_changed:
+                await self.repo.update_position_metadata(pos["id"], meta)
 
         return exits
+
+    async def evaluate_qualification_gate(
+        self, initial_capital: Decimal = Decimal("15000")
+    ) -> QualificationReport:
+        """Evaluate Priority 7C Forward Paper Qualification Gate against closed journal trades."""
+        journals = await self.repo.get_journal_entries()
+        return self.qualification_gate.evaluate(journals, initial_capital=initial_capital)
 
     async def enforce_daily_limits(self, quotes: Any, now: datetime) -> dict[str, Any]:
         """Persist warning/block/stop state and flatten paper positions at the hard limit."""

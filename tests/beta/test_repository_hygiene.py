@@ -39,7 +39,22 @@ def test_active_source_has_no_legacy_exchange_or_order_surface():
 
 
 def test_repository_contains_no_runtime_database_or_environment_file():
-    assert not list(ROOT.rglob("*.db"))
+    import subprocess
+
+    data_dir = (ROOT / "data").resolve()
+    stray_dbs = [
+        db for db in ROOT.rglob("*.db")
+        if data_dir not in db.resolve().parents
+    ]
+    assert not stray_dbs
+    tracked = subprocess.run(
+        ["git", "ls-files", "*.db", "*.sqlite*", ".env"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+    assert tracked == ""
     assert not (ROOT / ".env").exists()
 
 

@@ -70,6 +70,18 @@ class PaperExecutionRepository:
             rows = await cursor.fetchall()
         return [dict(row) for row in rows]
 
+    async def update_position_metadata(self, position_id: str, metadata: dict[str, Any]) -> None:
+        await self.conn.execute(
+            "UPDATE beta_positions SET charge_breakdown=? WHERE id=? AND status='OPEN'",
+            (json.dumps(metadata), position_id),
+        )
+        await self.conn.commit()
+
+    async def get_journal_entries(self) -> list[dict[str, Any]]:
+        async with self.conn.execute("SELECT * FROM beta_journal ORDER BY exit_timestamp") as cursor:
+            rows = await cursor.fetchall()
+        return [dict(row) for row in rows]
+
     async def save_daily_risk_state(self, state: DailyRiskState, updated_at: datetime) -> None:
         await self.conn.execute(
             """INSERT INTO beta_paper_daily_risk

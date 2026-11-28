@@ -148,3 +148,127 @@ async def test_paper_evaluates_swing_exits_for_tp_and_sl():
         assert (await cursor.fetchone())[0] == 1
 
     await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_paper_ratcheted_trailing_stop_and_time_decay_exits():
+    """Verify +1R breakeven ratchet, +1.5R monotonic trailing lock-in, and time-decay exit."""
+    import json
+
+    conn = await aiosqlite.connect(":memory:")
+    conn.row_factory = aiosqlite.Row
+    store = BetaStore(conn)
+    await store.initialize()
+    repo = PaperExecutionRepository(conn)
+    await repo.initialize_account(Decimal("15000"))
+
+    symbol = StockSymbol.parse("NSE:TATASTEEL")
+    now = datetime(2026, 11, 2, 5, 0, tzinfo=timezone.utc)
+    service = IndianPaperService(repo, allocation=Decimal("1000"), max_holding_days=15)
+
+    # Open position: Entry 100, Initial SL 95 (1R = 5), TP 125
+    signal = {
+        "id": "sig-trail-1",
+        "symbol": "TATASTEEL",
+        "exchange": "NSE",
+        "strategy": "VCP",
+        "price": "100.00",
+        "mode": "PAPER",
+        "stop_loss": "95.00",
+        "take_profit": "125.00",
+        "timeframe": "15m",
+    }
+    await service.handle_signal(signal, MarketQuote(symbol, Decimal("100.00"), now, "TRADINGVIEW", 0), now)
+
+    class QuoteFeed:
+        def __init__(self, price: str, ts: datetime):
+            self.quote = MarketQuote(symbol, Decimal(price), ts, "TRADINGVIEW", 0)
+        async def get_latest(self, _):
+            return self.quote
+
+    # 1. Advance to +1R (105.00) -> SL ratchets to fee-adjusted breakeven (100.30)
+    t1 = now + timedelta(days=1)
+    assert await service.evaluate_open_positions(QuoteFeed("105.00", t1), t1) == []
+    meta1 = json.loads((await repo.get_open_positions())[0]["charge_breakdown"])
+    assert meta1["stop_loss"] == "100.30"
+    assert meta1["trailing_active"] is True
+
+    # 2. Advance to +2R (110.00) -> SL ratchets to 105.00 (110 - 5)
+    t2 = now + timedelta(days=2)
+    assert await service.evaluate_open_positions(QuoteFeed("110.00", t2), t2) == []
+    meta2 = json.loads((await repo.get_open_positions())[0]["charge_breakdown"])
+    assert meta2["stop_loss"] == "105.00"
+
+    # 3. Mild pullback to 107.00 -> SL stays monotonic at 105.00 (never lowers)
+    t3 = now + timedelta(days=3)
+    assert await service.evaluate_open_positions(QuoteFeed("107.00", t3), t3) == []
+    meta3 = json.loads((await repo.get_open_positions())[0]["charge_breakdown"])
+    assert meta3["stop_loss"] == "105.00"
+
+    # 4. Pullback through ratcheted SL at 104.80 -> closes with TRAILING_STOP_HIT and net profit
+    t4 = now + timedelta(days=4)
+    exits = await service.evaluate_open_positions(QuoteFeed("104.80", t4), t4)
+    assert len(exits) == 1
+    assert exits[0]["reason"] == "TRAILING_STOP_HIT"
+    assert Decimal(str(exits[0]["net_pnl"])) > 0
+
+    # 5. Stagnant trade held past max_holding_days=15 closes via TIME_DECAY_EXIT
+    sym2 = StockSymbol.parse("NSE:NMDC")
+    sig2 = {
+        "id": "sig-decay-1",
+        "symbol": "NMDC",
+        "exchange": "NSE",
+        "strategy": "NR7",
+        "price": "80.00",
+        "mode": "PAPER",
+        "stop_loss": "74.00",
+        "take_profit": "95.00",
+    }
+    await service.handle_signal(sig2, MarketQuote(sym2, Decimal("80.00"), now, "TRADINGVIEW", 0), now)
+    t_expired = now + timedelta(days=16)
+
+    class QuoteFeed2:
+        async def get_latest(self, _):
+            return MarketQuote(sym2, Decimal("80.50"), t_expired, "TRADINGVIEW", 0)
+
+    decay_exits = await service.evaluate_open_positions(QuoteFeed2(), t_expired)
+    assert len(decay_exits) == 1
+    assert decay_exits[0]["reason"] == "TIME_DECAY_EXIT"
+    await conn.close()
+
+
+def test_forward_paper_qualification_gate_enforces_200_trades_pf_and_drawdown():
+    """Verify Priority 7C gate blocks premature/unprofitable runs and passes valid >=200 runs."""
+    from paper.qualification_gate import PaperQualificationGate
+
+    gate = PaperQualificationGate(
+        min_closed_trades=200,
+        min_profit_factor=Decimal("1.30"),
+        max_drawdown_pct=Decimal("10.00"),
+    )
+
+    # 1. Empty / early run -> blocked on trade count & profit factor
+    early = gate.evaluate([], initial_capital=Decimal("15000"))
+    assert early.qualified is False
+    assert any("INSUFFICIENT_TRADES" in b for b in early.blockers)
+
+    # 2. 200 trades, 120 wins (+25 INR) & 80 losses (-20 INR) -> PF = 3000/1600 = 1.88, low DD -> QUALIFIED
+    passing_rows = [
+        {"net_pnl": "25.00" if i % 5 in (0, 1, 2) else "-20.00", "entry_charges": "1.20", "exit_charges": "1.20"}
+        for i in range(200)
+    ]
+    passed = gate.evaluate(passing_rows, initial_capital=Decimal("15000"))
+    assert passed.qualified is True
+    assert passed.closed_trades == 200
+    assert passed.profit_factor >= Decimal("1.30")
+    assert passed.max_drawdown_pct <= Decimal("10.00")
+    assert passed.blockers == ()
+
+    # 3. 200 trades but severe early losing streak (>10% drawdown on 15,000 = >1,500 loss) -> BLOCKED
+    high_dd_rows = (
+        [{"net_pnl": "-100.00", "entry_charges": "1.00", "exit_charges": "1.00"} for _ in range(20)]
+        + [{"net_pnl": "30.00", "entry_charges": "1.00", "exit_charges": "1.00"} for _ in range(180)]
+    )
+    dd_blocked = gate.evaluate(high_dd_rows, initial_capital=Decimal("15000"))
+    assert dd_blocked.qualified is False
+    assert any("MAX_DRAWDOWN_EXCEEDED" in b for b in dd_blocked.blockers)

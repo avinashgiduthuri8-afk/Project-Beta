@@ -312,7 +312,10 @@ class TelegramClient:
                     {"text": "📡 TV Screener", "callback_data": "cb:tv_scan"},
                 ],
                 [
+                    {"text": "🏁 Paper Gate", "callback_data": "cb:gate"},
                     {"text": "🔄 Refresh", "callback_data": "cb:status"},
+                ],
+                [
                     {"text": "🛑 Emergency Stop", "callback_data": "cb:stop"},
                 ],
             ]
@@ -397,6 +400,8 @@ class TelegramClient:
             await self._send_watchlist(chat_id)
         elif cmd in ("/tv_scan", "/tv", "tv_scan", "tv", "/screener", "screener"):
             await self._send_tv_scan(chat_id)
+        elif cmd in ("/gate", "gate"):
+            await self._send_gate(chat_id, db_path)
         elif cmd in ("/stop", "stop", "/emergency_stop"):
             await self._handle_stop_command(chat_id, db_path)
         elif cmd in ("/resume", "resume"):
@@ -441,6 +446,8 @@ class TelegramClient:
             await self._render_watchlist_edit(chat_id, msg_id)
         elif data == "cb:tv_scan":
             await self._render_tv_scan_edit(chat_id, msg_id)
+        elif data == "cb:gate":
+            await self._render_gate_edit(chat_id, msg_id, db_path)
         elif data == "cb:stop":
             await self._handle_stop_callback(chat_id, msg_id, db_path)
 
@@ -869,6 +876,49 @@ class TelegramClient:
     async def _render_tv_scan_edit(self, chat_id: str | int, msg_id: int) -> None:
         text = await self._compile_tv_scan_text()
         await self.edit_message_text(text, chat_id, msg_id, reply_markup=self._build_back_keyboard("cb:tv_scan"))
+
+    async def _compile_gate_text(self, db_path: str) -> str:
+        from services.paper_bot.qualification_gate import PaperQualificationGate
+
+        rows: list[dict[str, Any]] = []
+        if Path(db_path).exists():
+            try:
+                conn = await open_beta_database(db_path, read_only=True)
+                try:
+                    async with conn.execute("SELECT * FROM beta_journal ORDER BY exit_timestamp") as cur:
+                        rows = [dict(r) for r in await cur.fetchall()]
+                finally:
+                    await conn.close()
+            except Exception as e:
+                logger.debug("Error querying gate journal rows: %s", e)
+
+        report = PaperQualificationGate().evaluate(rows)
+        badge = "✅ QUALIFIED" if report.qualified else "⏳ ACCUMULATING"
+        blockers_str = (
+            "\n".join(f"  • <code>{b}</code>" for b in report.blockers)
+            if report.blockers
+            else "  • None — all thresholds satisfied"
+        )
+        sign = "+" if report.net_pnl >= 0 else ""
+        return (
+            f"🏁 <b>FORWARD PAPER QUALIFICATION GATE</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+            f"<b>Status:</b> {badge} ({report.progress_pct}%)\n"
+            f"• <b>Closed Trades:</b> {report.closed_trades} / {report.required_trades}\n"
+            f"• <b>Win / Loss:</b> {report.wins}W – {report.losses}L ({report.win_rate_pct}%)\n"
+            f"• <b>Profit Factor:</b> {report.profit_factor} (min {report.required_profit_factor})\n"
+            f"• <b>Max Drawdown:</b> {report.max_drawdown_pct}% (max {report.max_allowed_drawdown_pct}%)\n"
+            f"• <b>Net P&L:</b> {sign}₹{report.net_pnl:,.2f} (Charges: ₹{report.total_charges:,.2f})\n\n"
+            f"<b>Remaining Gate Blockers:</b>\n{blockers_str}"
+        )
+
+    async def _send_gate(self, chat_id: str | int, db_path: str) -> None:
+        text = await self._compile_gate_text(db_path)
+        await self.send_message(text, target_chat_id=str(chat_id), reply_markup=self._build_back_keyboard("cb:gate"))
+
+    async def _render_gate_edit(self, chat_id: str | int, msg_id: int, db_path: str) -> None:
+        text = await self._compile_gate_text(db_path)
+        await self.edit_message_text(text, chat_id, msg_id, reply_markup=self._build_back_keyboard("cb:gate"))
 
     async def _handle_stop_command(self, chat_id: str | int, db_path: str) -> None:
         self._emergency_stop_triggered = True

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 import json
@@ -10,6 +11,7 @@ from typing import Any
 import aiosqlite
 
 from learner.safety import CalibrationSafety
+from services.learner.scoring import StrategyHealthReport, StrategyHealthScorer
 
 
 class IndianLearnerService:
@@ -21,11 +23,13 @@ class IndianLearnerService:
         min_trades: int = 3,
         write_conn: aiosqlite.Connection | None = None,
         telegram_client: Any | None = None,
+        scorer: StrategyHealthScorer | None = None,
     ) -> None:
         self.conn = conn
         self.write_conn = write_conn or conn
         self.min_trades = max(1, min_trades)
         self.telegram_client = telegram_client
+        self.scorer = scorer or StrategyHealthScorer()
 
     @staticmethod
     def _validate(row: dict) -> tuple[bool, Decimal | None]:
@@ -50,48 +54,88 @@ class IndianLearnerService:
         if len(rows) < self.min_trades:
             return {"status": "INSUFFICIENT_DATA", "stages": [8], "trade_count": len(rows), "invalid_rows": 0, "new_audits": 0}
 
-        pnls = [pnl for _, (_, pnl) in validated if pnl is not None]
-        wins = sum(1 for pnl in pnls if pnl > 0)
-        win_rate = Decimal(wins) / Decimal(len(pnls))
-        multiplier = max(Decimal("0.80"), min(Decimal("1.20"), Decimal("1") + (win_rate - Decimal("0.5")) * Decimal("0.2")))
-        threshold = max(Decimal("85"), min(Decimal("95"), Decimal("90") - win_rate * Decimal("10")))
-        calibration = {"strategy": "STE", "weight_multiplier": str(multiplier), "confluence_threshold": str(threshold)}
-        safety = CalibrationSafety().validate(calibration)
-        if not safety.accepted:
-            return {
-                "status": "REJECTED", "stages": [8, 9], "trade_count": len(rows),
-                "invalid_rows": 0, "new_audits": 0, "reason": safety.code,
-            }
+        pnls_by_strategy: dict[str, list[Decimal]] = defaultdict(list)
+        for row, (_, pnl) in validated:
+            if pnl is not None:
+                pnls_by_strategy[str(row["strategy"])].append(pnl)
+
+        reports_by_strategy: dict[str, StrategyHealthReport] = {}
+        calibrations_by_strategy: dict[str, dict[str, str]] = {}
+        safety_guard = CalibrationSafety()
+
+        for strat_name in sorted(pnls_by_strategy):
+            report = self.scorer.evaluate(strat_name, pnls_by_strategy[strat_name])
+            proposal = report.calibration_dict()
+            safety = safety_guard.validate(proposal)
+            if not safety.accepted:
+                return {
+                    "status": "REJECTED",
+                    "stages": [8, 9],
+                    "trade_count": len(rows),
+                    "invalid_rows": 0,
+                    "new_audits": 0,
+                    "reason": safety.code,
+                }
+            reports_by_strategy[strat_name] = report
+            calibrations_by_strategy[strat_name] = proposal
+
+        # Dominant strategy calibration retained on top-level `calibration` key for compatibility
+        dominant_strategy = max(
+            reports_by_strategy.values(),
+            key=lambda r: (r.trade_count, r.strategy),
+        ).strategy
+        primary_report = reports_by_strategy[dominant_strategy]
+        primary_calibration = calibrations_by_strategy[dominant_strategy]
 
         inserted = 0
         now = datetime.now(timezone.utc).isoformat()
         for row, (_, pnl) in validated:
+            strat = str(row["strategy"])
+            strat_calibration = calibrations_by_strategy[strat]
             diagnosis = "PROFITABLE_SETUP" if pnl and pnl > 0 else "LOSS_REVIEW"
             cursor = await self.write_conn.execute(
                 """INSERT OR IGNORE INTO beta_learning_audit
                 (journal_id,strategy,diagnosis,candidate_multiplier,promoted,created_at)
                 VALUES(?,?,?,?,?,?)""",
-                (row["id"], row["strategy"], diagnosis, json.dumps(calibration), 1, now),
+                (row["id"], strat, diagnosis, json.dumps(strat_calibration), 1, now),
             )
             inserted += max(0, cursor.rowcount)
         await self.write_conn.commit()
-        await self.write_conn.execute(
-            """INSERT INTO beta_learner_calibrations
-            (candidate_json,evidence_json,status,created_at) VALUES(?,?,?,?)""",
-            (json.dumps(calibration, sort_keys=True),
-             json.dumps({"trade_count": len(rows), "win_rate": str(win_rate)}, sort_keys=True),
-             "PROMOTED", now),
-        )
+
+        for strat_name in sorted(reports_by_strategy):
+            rep = reports_by_strategy[strat_name]
+            cal = calibrations_by_strategy[strat_name]
+            await self.write_conn.execute(
+                """INSERT INTO beta_learner_calibrations
+                (candidate_json,evidence_json,status,created_at) VALUES(?,?,?,?)""",
+                (
+                    json.dumps(cal, sort_keys=True),
+                    json.dumps(rep.evidence_dict(), sort_keys=True),
+                    "PROMOTED",
+                    now,
+                ),
+            )
         await self.write_conn.commit()
+
         if self.telegram_client and inserted > 0:
             try:
                 await self.telegram_client.notify_learning_calibration(
-                    strategy=calibration["strategy"],
-                    weight_multiplier=float(multiplier),
-                    threshold=float(threshold),
-                    win_rate=float(win_rate) * 100.0,
-                    trades_count=len(rows),
+                    strategy=primary_calibration["strategy"],
+                    weight_multiplier=float(primary_report.weight_multiplier),
+                    threshold=float(primary_report.confluence_threshold),
+                    win_rate=float(primary_report.win_rate) * 100.0,
+                    trades_count=primary_report.trade_count,
                 )
             except Exception:
                 pass
-        return {"status": "COMPLETED", "stages": [8, 9, 10], "trade_count": len(rows), "invalid_rows": 0, "new_audits": inserted, "calibration": calibration}
+
+        return {
+            "status": "COMPLETED",
+            "stages": [8, 9, 10],
+            "trade_count": len(rows),
+            "invalid_rows": 0,
+            "new_audits": inserted,
+            "calibration": primary_calibration,
+            "calibrations": calibrations_by_strategy,
+            "health_reports": {k: v.evidence_dict() for k, v in reports_by_strategy.items()},
+        }
